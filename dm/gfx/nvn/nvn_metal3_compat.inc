@@ -8,6 +8,8 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
+#include <pthread.h>
+#include <stdlib.h>
 
 static NSRecursiveLock *nx3_registry_lock;
 static NSHashTable *nx3_resources;
@@ -26,7 +28,55 @@ static NSMapTable *nx3_texture_ids, *nx3_sampler_ids;
 @implementation NX3ResourceSnapshot @end
 static NSMutableArray<NX3BufferRange *> *nx3_buffer_ranges;
 static _Atomic uint64_t nx3_resource_generation;
-static _Atomic uint64_t nx3_lookups, nx3_binding_sets, nx3_binding_skips, nx3_declarations;
+// Diagnostic counters are thread-local: encoding does not contend with present.
+typedef struct {
+    uint64_t lookups, binding_sets, binding_skips;
+    uint64_t render_batches, compute_batches, empty_batches, resources, max_resources;
+    uint64_t first, registry, reset;
+    double start, declare_us, max_declare_us;
+} NX3Perf;
+static _Thread_local NX3Perf nx3_perf;
+static inline int nx3_perf_on(void) {
+    static _Thread_local int enabled = -1;
+    if (enabled < 0) {
+        const char *value = getenv("DM_NVN_METAL3_PERF");
+        enabled = value && value[0] == '1' && value[1] == 0;
+    }
+    return enabled;
+}
+#define NX3_PERF_INC(field) do { if (nx3_perf_on()) nx3_perf.field++; } while (0)
+static void nx3_perf_declare(int kind, size_t count, int seen, int reset, double before, double after) {
+    NX3Perf *p = &nx3_perf;
+    if (!p->start) p->start = before;
+    if (seen) { if (reset) p->reset++; else p->registry++; } else p->first++;
+    if (!count) p->empty_batches++;
+    else if (kind == 1) p->render_batches++;
+    else p->compute_batches++;
+    p->resources += count;
+    if (count > p->max_resources) p->max_resources = count;
+    double us = (after - before) * 1e6;
+    p->declare_us += us;
+    if (us > p->max_declare_us) p->max_declare_us = us;
+    if (after - p->start < 2.0) return;
+    uint64_t tid = 0;
+    pthread_threadid_np(NULL, &tid);
+    char name[64] = "";
+    pthread_getname_np(pthread_self(), name, sizeof name);
+    fprintf(stderr, "[dm] [metal3-perf] tid=%llu thread=%s window_s=%.3f "
+        "render_batches=%llu compute_batches=%llu empty_batches=%llu "
+        "first=%llu registry=%llu binding_reset=%llu resources=%llu max_batch=%llu "
+        "declare_cpu_ms=%.3f max_declare_cpu_ms=%.3f "
+        "buffer_lookups=%llu binding_writes=%llu binding_reuses=%llu\n",
+        (unsigned long long)tid, name[0] ? name : "unnamed", after - p->start,
+        (unsigned long long)p->render_batches, (unsigned long long)p->compute_batches,
+        (unsigned long long)p->empty_batches, (unsigned long long)p->first,
+        (unsigned long long)p->registry, (unsigned long long)p->reset,
+        (unsigned long long)p->resources, (unsigned long long)p->max_resources,
+        p->declare_us / 1000.0, p->max_declare_us / 1000.0,
+        (unsigned long long)p->lookups, (unsigned long long)p->binding_sets,
+        (unsigned long long)p->binding_skips);
+    *p = (NX3Perf){ .start = after };
+}
 static void nx3_register(id object) {
     if (!object) return;
     static dispatch_once_t once;
@@ -92,7 +142,7 @@ static id nx3_id(uint64_t value, BOOL sampler) {
 }
 static id<MTLBuffer> nx3_buffer(uint64_t address, NSUInteger *offset) {
     if (!address) { *offset = 0; return nil; }
-    atomic_fetch_add_explicit(&nx3_lookups, 1, memory_order_relaxed);
+    NX3_PERF_INC(lookups);
     [nx3_registry_lock lock];
     id<MTLBuffer> selected = nil;
     NSUInteger lo = 0, hi = nx3_buffer_ranges.count;
@@ -104,11 +154,6 @@ static id<MTLBuffer> nx3_buffer(uint64_t address, NSUInteger *offset) {
     [nx3_registry_lock unlock];
     if (!selected) { fprintf(stderr, "[RED] Metal3 unresolved GPU buffer address 0x%llx\n", (unsigned long long)address); abort(); }
     return selected;
-}
-static void nx3_stats_line(char *out, size_t size) {
-    snprintf(out, size, "buffer lookups %llu, native binding writes %llu, unchanged bindings reused %llu, resource declaration batches %llu",
-        (unsigned long long)atomic_exchange(&nx3_lookups, 0), (unsigned long long)atomic_exchange(&nx3_binding_sets, 0),
-        (unsigned long long)atomic_exchange(&nx3_binding_skips, 0), (unsigned long long)atomic_exchange(&nx3_declarations, 0));
 }
 
 @interface NX3AllocatorDescriptor : NSObject
@@ -197,6 +242,7 @@ static void nx3_pipeline_save(id pipeline, NX3PipelineBindings *bindings) {
     uint64_t boundAddresses[5][31], boundTextures[5][128], boundSamplers[5][128];
     uint32_t validAddresses[5]; uint64_t validTextures[5][2], validSamplers[5][2];
     uint64_t declaredGeneration;
+    BOOL perfHasDeclared; // per native encoder, survives a table/cache reset
     NX3ResourceSnapshot *resourceSnapshot;
     BOOL reflectedResources;
     __unsafe_unretained id reflectedObjects[256]; MTLResourceUsage reflectedUsage[256]; NSUInteger reflectedCount;
@@ -207,7 +253,7 @@ static void nx3_pipeline_save(id pipeline, NX3PipelineBindings *bindings) {
 @end
 @implementation NX3Encoder
 - (void)resetBindings { memset(validAddresses, 0, sizeof validAddresses); memset(validTextures, 0, sizeof validTextures); memset(validSamplers, 0, sizeof validSamplers); declaredGeneration = 0; reflectedResources = NO; reflectedCount = 0; }
-- (id)compute { if (kind == 3) { [native endEncoding]; native = nil; } if (!native) { native = [cb computeCommandEncoder]; [self resetBindings];
+- (id)compute { if (kind == 3) { [native endEncoding]; native = nil; } if (!native) { native = [cb computeCommandEncoder]; perfHasDeclared = NO; [self resetBindings];
         if (computePipeline) [native setComputePipelineState:computePipeline];
         for (NSUInteger i=0;i<32;i++) if (threadgroupMask & (1u<<i)) [native setThreadgroupMemoryLength:threadgroupLengths[i] atIndex:i]; } kind = 2; return native; }
 - (id)blit { if (kind == 2) { [native endEncoding]; native = nil; } if (!native) { native = [cb blitCommandEncoder]; [self resetBindings]; } kind = 3; return native; }
@@ -216,30 +262,30 @@ static void nx3_pipeline_save(id pipeline, NX3PipelineBindings *bindings) {
     if (!table) return;
     id enc = stage == 2 ? [self compute] : native;
     for (NSUInteger i = 0; i < 31; i++) if ((table->addressMask & (1u << i)) && (!pipelineBindings || (pipelineBindings->buffers[stage] & (1u << i)))) {
-        if ((validAddresses[stage] & (1u << i)) && boundAddresses[stage][i] == table->addresses[i]) { atomic_fetch_add_explicit(&nx3_binding_skips, 1, memory_order_relaxed); continue; }
+        if ((validAddresses[stage] & (1u << i)) && boundAddresses[stage][i] == table->addresses[i]) { NX3_PERF_INC(binding_skips); continue; }
         NSUInteger offset = 0; id<MTLBuffer> buffer = nx3_buffer(table->addresses[i], &offset);
         if (stage == 0) [enc setVertexBuffer:buffer offset:offset atIndex:i];
         else if (stage == 1) [enc setFragmentBuffer:buffer offset:offset atIndex:i];
         else if (stage == 3) [enc setObjectBuffer:buffer offset:offset atIndex:i];
         else if (stage == 4) [enc setMeshBuffer:buffer offset:offset atIndex:i];
         else [enc setBuffer:buffer offset:offset atIndex:i];
-        validAddresses[stage] |= 1u << i; boundAddresses[stage][i] = table->addresses[i]; atomic_fetch_add_explicit(&nx3_binding_sets, 1, memory_order_relaxed);
+        validAddresses[stage] |= 1u << i; boundAddresses[stage][i] = table->addresses[i]; NX3_PERF_INC(binding_sets);
     }
     for (NSUInteger i = 0; i < 128; i++) {
         if ((table->textureMask[i / 64] & (1ull << (i % 64))) && (!pipelineBindings || (pipelineBindings->textures[stage][i / 64] & (1ull << (i % 64))))) {
-            if ((validTextures[stage][i / 64] & (1ull << (i % 64))) && boundTextures[stage][i] == table->textures[i]) { atomic_fetch_add_explicit(&nx3_binding_skips, 1, memory_order_relaxed); }
+            if ((validTextures[stage][i / 64] & (1ull << (i % 64))) && boundTextures[stage][i] == table->textures[i]) { NX3_PERF_INC(binding_skips); }
             else {
             id texture = nx3_id(table->textures[i], NO);
             if (stage == 0) [enc setVertexTexture:texture atIndex:i]; else if (stage == 1) [enc setFragmentTexture:texture atIndex:i]; else if (stage == 3) [enc setObjectTexture:texture atIndex:i]; else if (stage == 4) [enc setMeshTexture:texture atIndex:i]; else [(id<MTLComputeCommandEncoder>)enc setTexture:texture atIndex:i];
-            validTextures[stage][i / 64] |= 1ull << (i % 64); boundTextures[stage][i] = table->textures[i]; atomic_fetch_add_explicit(&nx3_binding_sets, 1, memory_order_relaxed);
+            validTextures[stage][i / 64] |= 1ull << (i % 64); boundTextures[stage][i] = table->textures[i]; NX3_PERF_INC(binding_sets);
             }
         }
         if ((table->samplerMask[i / 64] & (1ull << (i % 64))) && (!pipelineBindings || (pipelineBindings->samplers[stage][i / 64] & (1ull << (i % 64))))) {
-            if ((validSamplers[stage][i / 64] & (1ull << (i % 64))) && boundSamplers[stage][i] == table->samplers[i]) { atomic_fetch_add_explicit(&nx3_binding_skips, 1, memory_order_relaxed); }
+            if ((validSamplers[stage][i / 64] & (1ull << (i % 64))) && boundSamplers[stage][i] == table->samplers[i]) { NX3_PERF_INC(binding_skips); }
             else {
             id sampler = nx3_id(table->samplers[i], YES);
             if (stage == 0) [enc setVertexSamplerState:sampler atIndex:i]; else if (stage == 1) [enc setFragmentSamplerState:sampler atIndex:i]; else if (stage == 3) [enc setObjectSamplerState:sampler atIndex:i]; else if (stage == 4) [enc setMeshSamplerState:sampler atIndex:i]; else [(id<MTLComputeCommandEncoder>)enc setSamplerState:sampler atIndex:i];
-            validSamplers[stage][i / 64] |= 1ull << (i % 64); boundSamplers[stage][i] = table->samplers[i]; atomic_fetch_add_explicit(&nx3_binding_sets, 1, memory_order_relaxed);
+            validSamplers[stage][i / 64] |= 1ull << (i % 64); boundSamplers[stage][i] = table->samplers[i]; NX3_PERF_INC(binding_sets);
             }
         }
     }
@@ -252,6 +298,9 @@ static void nx3_pipeline_save(id pipeline, NX3PipelineBindings *bindings) {
     // only when an allocation/view adds a possible argument-buffer pointee.
     uint64_t generation = atomic_load_explicit(&nx3_resource_generation, memory_order_acquire);
     if (declaredGeneration == generation) return;
+    const BOOL perf = nx3_perf_on();
+    const int reset = !declaredGeneration;
+    const double before = perf ? CACurrentMediaTime() : 0;
     @autoreleasepool {
         if (!resourceSnapshot) resourceSnapshot = [NX3ResourceSnapshot new];
         NSArray *resources = nx3_snapshot(resourceSnapshot); generation = resourceSnapshot.generation;
@@ -261,7 +310,11 @@ static void nx3_pipeline_save(id pipeline, NX3PipelineBindings *bindings) {
             if (kind == 1) [(id<MTLRenderCommandEncoder>)native useResources:objects count:count usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:MTLRenderStageVertex | MTLRenderStageFragment | (ot ? MTLRenderStageObject : 0) | (mt ? MTLRenderStageMesh : 0)];
             else [(id<MTLComputeCommandEncoder>)[self compute] useResources:objects count:count usage:MTLResourceUsageRead | MTLResourceUsageWrite];
         }
-        declaredGeneration = generation; atomic_fetch_add_explicit(&nx3_declarations, 1, memory_order_relaxed);
+        declaredGeneration = generation;
+        if (perf) {
+            nx3_perf_declare(kind, count, perfHasDeclared, reset, before, CACurrentMediaTime());
+            perfHasDeclared = YES;
+        }
     }
 }
 - (void)beginReflectedResources { if (kind != 1) [self compute]; reflectedResources = YES; }
